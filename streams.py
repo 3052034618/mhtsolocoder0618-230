@@ -397,7 +397,7 @@ class PriorityTree:
                    active_streams: Set[int],
                    result: List[int]) -> None:
         if node.stream_id != 0 and node.stream_id in active_streams:
-            if node.stream.has_data_to_send() and node.stream.can_send:
+            if node.stream.has_data_to_send():
                 result.append(node.stream_id)
 
         children = sorted(
@@ -428,6 +428,12 @@ class StreamManager:
             elif stream_id in self.streams:
                 raise ValueError(f"Stream {stream_id} already exists")
 
+            if (self.is_client and stream_id % 2 == 0) or \
+               (not self.is_client and stream_id % 2 == 1):
+                raise ValueError(
+                    f"Invalid stream ID {stream_id} for "
+                    f"{'client' if self.is_client else 'server'}")
+
             if (self.max_concurrent_streams is not None and
                     self._count_active_streams() >= self.max_concurrent_streams):
                 raise RuntimeError("Maximum concurrent streams exceeded")
@@ -446,12 +452,6 @@ class StreamManager:
         with self._lock:
             if stream_id in self.streams:
                 return self.streams[stream_id]
-
-            if (self.is_client and stream_id % 2 == 0) or \
-               (not self.is_client and stream_id % 2 == 1):
-                raise ValueError(
-                    f"Invalid stream ID {stream_id} for "
-                    f"{'client' if self.is_client else 'server'}")
 
             if (self.max_concurrent_streams is not None and
                     self._count_active_streams() >= self.max_concurrent_streams):

@@ -67,8 +67,8 @@ class HTTP2Connection:
         self._header_buffer: Dict[int, bytes] = {}
         self._continuation_expected: Optional[int] = None
 
-        self._lock = threading.Lock()
-        self._write_lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._write_lock = threading.RLock()
 
         self.on_frame_sent: Optional[Callable[[Frame], None]] = None
         self.on_frame_received: Optional[Callable[[Frame], None]] = None
@@ -168,7 +168,7 @@ class HTTP2Connection:
             self._handle_push_promise(frame)
 
         if self._continuation_expected is None:
-            self._process_complete_headers(frame.stream_id)
+            self._process_complete_headers(frame.stream_id, frame)
 
     def _handle_settings(self, frame: Frame) -> None:
         if frame.stream_id != 0:
@@ -324,8 +324,15 @@ class HTTP2Connection:
             header_data = headers_info['header_block_fragment']
 
             if frame.stream_id != 0:
+                is_new_stream = frame.stream_id not in self.stream_manager.streams
                 stream = self.stream_manager.get_or_create_stream(frame.stream_id)
                 self.flow_controller.init_stream(frame.stream_id)
+
+                if is_new_stream:
+                    if frame.stream_id > self._last_stream_id:
+                        self._last_stream_id = frame.stream_id
+                    if self.on_stream_created:
+                        self.on_stream_created(stream)
 
                 try:
                     stream.transition_on_recv(frame.type, frame.flags)
@@ -341,12 +348,6 @@ class HTTP2Connection:
                         headers_info['stream_dependency'],
                         headers_info['weight']
                     )
-
-                if frame.stream_id > self._last_stream_id:
-                    self._last_stream_id = frame.stream_id
-
-                if self.on_stream_created and stream.is_idle:
-                    self.on_stream_created(stream)
 
             self._header_buffer[frame.stream_id] = header_data
 
@@ -439,17 +440,21 @@ class HTTP2Connection:
         self._header_buffer[promised_stream_id] = info['header_block_fragment']
 
         if frame.has_flag(FrameFlag.END_HEADERS):
-            self._process_complete_headers(promised_stream_id)
+            self._process_complete_headers(promised_stream_id, frame)
         else:
             self._continuation_expected = promised_stream_id
 
-        self.stream_manager.get_or_create_stream(promised_stream_id)
+        is_new_stream = promised_stream_id not in self.stream_manager.streams
+        push_stream = self.stream_manager.get_or_create_stream(promised_stream_id)
         self.stream_manager._closed_streams.discard(promised_stream_id)
-        push_stream = self.stream_manager.get_stream(promised_stream_id)
+
+        if is_new_stream and self.on_stream_created:
+            self.on_stream_created(push_stream)
+
         if push_stream:
             push_stream.reserve_remote()
 
-    def _process_complete_headers(self, stream_id: int) -> None:
+    def _process_complete_headers(self, stream_id: int, frame: Frame) -> None:
         if stream_id not in self._header_buffer:
             return
 
@@ -465,11 +470,11 @@ class HTTP2Connection:
 
         stream = self.stream_manager.get_stream(stream_id)
         if stream:
-            is_response = self.is_client and stream_id % 2 == 0
+            is_response = self.is_client and any(h[0] == ':status' for h in headers)
             stream.add_headers(headers, is_response=is_response)
 
             if is_response and stream.response_headers_complete:
-                if stream.get_body() and stream.has_flag(FrameFlag.END_STREAM) if hasattr(stream, 'has_flag') else False:
+                if frame.has_flag(FrameFlag.END_STREAM):
                     if self.on_response:
                         self.on_response(
                             stream_id,
@@ -490,8 +495,20 @@ class HTTP2Connection:
             if stream_id is None:
                 stream = self.stream_manager.create_stream()
                 stream_id = stream.stream_id
+                is_new_stream = True
             else:
+                is_new_stream = stream_id not in self.stream_manager.streams
+                if is_new_stream:
+                    if (self.is_client and stream_id % 2 == 0) or \
+                       (not self.is_client and stream_id % 2 == 1):
+                        raise ValueError(
+                            f"Invalid stream ID {stream_id} for "
+                            f"{'client' if self.is_client else 'server'}")
                 stream = self.stream_manager.get_or_create_stream(stream_id)
+
+            if is_new_stream:
+                if self.on_stream_created:
+                    self.on_stream_created(stream)
 
             self.flow_controller.init_stream(stream_id)
 
@@ -698,6 +715,9 @@ class HTTP2Connection:
             self._send_queue.appendleft(frame)
         else:
             self._send_queue.append(frame)
+
+        if self.on_frame_sent:
+            self.on_frame_sent(frame)
 
     def _connection_error(self, error_code: ErrorCode, message: str) -> None:
         self.send_goaway(
